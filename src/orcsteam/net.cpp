@@ -27,19 +27,35 @@ static const DWORD kDiagStatsEveryMs = 10000;
 static const LONG kDiagErrors = 20;  // per kind of error, then only counted
 static const DWORD kVirtualNet = 0x0A000000, kVirtualMask = 0xFF000000;  // 10.0.0.0/8, host order
 
+// Who may reach the game (accept_all=1 in orcsteam.ini turns this off): players in our session lobbies, and
+// players the game itself sent to recently. Anyone else who knows a SteamID could otherwise feed the game's
+// 2012 network code whatever they like. A packet from someone not (yet) allowed waits kPendingMs: a player
+// who just joined our lobby shows up in its member list a moment after their first packets.
+static const DWORD kContactMs = 120000;
+static const DWORD kPendingMs = 3000;
+static const int kPendingMax = 32;
+static const int kMaxGamePorts = 16;
+
 struct Peer {
     DWORD ip;
     DWORD accountId;
     LONG sent, recv;
     LONGLONG bytesSent, bytesRecv;
     LONG lastSent, lastRecv;  // at the previous stats line
+    DWORD lastSendTick;       // the game sent to them (0 = never)
 };
+struct Pending { DWORD accountId, tick, size; BYTE data[4096]; };
+struct GamePort { SOCKET s; WORD port; };  // port in network order
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static Peer g_peers[kMaxPeers];
+static Pending g_pending[kPendingMax];  // pump thread only
+static int g_pendingCount;
+static GamePort g_gamePorts[kMaxGamePorts];
 static SOCKET g_inject = INVALID_SOCKET;
 static WORD g_injectPort;  // network order
 static volatile LONG g_dropNoPeer, g_dropSend, g_injectFail, g_recvError, g_recvForeign, g_badMagic;
+static volatile LONG g_dropStranger, g_dropPort;
 
 // diag: how many packets per peer and direction are logged one by one (diag_packets in orcsteam.ini).
 static LONG DiagPackets() {
@@ -86,6 +102,60 @@ static Peer* FindPeer(DWORD ip) {  // caller holds g_lock
     for (Peer& p : g_peers)
         if (p.ip == ip) return &p;
     return nullptr;
+}
+
+static bool AcceptAll() {
+    static int v = -1;
+    if (v < 0) v = OrcsteamIniInt("accept_all", 0) != 0 ? 1 : 0;
+    return v == 1;
+}
+
+bool NetAllowed(DWORD accountId) {
+    if (AcceptAll() || accountId == LocalAccountId()) return true;
+    unsigned long members[16];
+    int n = SessionPeers(members, 16);
+    for (int i = 0; i < n; i++)
+        if (members[i] == accountId) return true;
+    bool contacted = false;
+    DWORD now = GetTickCount();
+    AcquireSRWLockShared(&g_lock);
+    for (const Peer& p : g_peers)
+        if (p.accountId == accountId && p.lastSendTick && now - p.lastSendTick < kContactMs) contacted = true;
+    ReleaseSRWLockShared(&g_lock);
+    return contacted;
+}
+
+// The game's own sockets: datagrams from players go only to these ports, never to another program on 127.0.0.1.
+void NetGameSocket(SOCKET s, WORD port) {
+    if (!port) return;
+    AcquireSRWLockExclusive(&g_lock);
+    GamePort* slot = nullptr;
+    for (GamePort& g : g_gamePorts)
+        if (g.port && g.s == s) slot = &g;
+    if (!slot)
+        for (GamePort& g : g_gamePorts)
+            if (!g.port) {
+                slot = &g;
+                break;
+            }
+    if (slot) *slot = {s, port};
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+void NetGameSocketClosed(SOCKET s) {
+    AcquireSRWLockExclusive(&g_lock);
+    for (GamePort& g : g_gamePorts)
+        if (g.s == s) g = {};
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+static bool IsGamePort(WORD port) {
+    bool found = false;
+    AcquireSRWLockShared(&g_lock);
+    for (const GamePort& g : g_gamePorts)
+        if (g.port && g.port == port) found = true;
+    ReleaseSRWLockShared(&g_lock);
+    return found;
 }
 
 static bool EnsureInjector() {
@@ -139,7 +209,8 @@ static bool SendVirtual(SOCKET s, const sockaddr* to, const BYTE* data, int len)
     if (!IsVirtual(dst->sin_addr.s_addr)) return false;
 
     WORD srcPort = LocalPort(s);
-    if (!srcPort) srcPort = dst->sin_port;
+    if (srcPort) NetGameSocket(s, srcPort);  // replies come back to this port
+    else srcPort = dst->sin_port;
     AcquireSRWLockExclusive(&g_lock);
     Peer* p = FindPeer(dst->sin_addr.s_addr);
     DWORD accountId = p ? p->accountId : 0;
@@ -147,6 +218,7 @@ static bool SendVirtual(SOCKET s, const sockaddr* to, const BYTE* data, int len)
     if (p) {
         index = ++p->sent;
         p->bytesSent += len;
+        p->lastSendTick = GetTickCount() | 1;
     }
     ReleaseSRWLockExclusive(&g_lock);
     if (!accountId) {
@@ -205,42 +277,91 @@ static void LogStats(const SteamApi& s) {
                     known && st.m_bConnecting ? ", connecting" : "", known && st.m_bUsingRelay ? ", relay" : "",
                     st.m_eP2PSessionError, st.m_nPacketsQueuedForSend, st.m_nBytesQueuedForSend);
     }
-    if (g_dropNoPeer || g_dropSend || g_injectFail || g_recvError || g_recvForeign || g_badMagic)
+    if (g_dropNoPeer || g_dropSend || g_injectFail || g_recvError || g_recvForeign || g_badMagic || g_dropStranger || g_dropPort)
         OverrideLog("net: dropped %ld (no peer), %ld (steam send failed), %ld (inject failed); recv errors %ld, "
-                    "foreign datagrams %ld, bad p2p magic %ld",
-                    g_dropNoPeer, g_dropSend, g_injectFail, g_recvError, g_recvForeign, g_badMagic);
+                    "foreign datagrams %ld, bad p2p magic %ld; from strangers %ld, to a port not the game's %ld",
+                    g_dropNoPeer, g_dropSend, g_injectFail, g_recvError, g_recvForeign, g_badMagic, g_dropStranger, g_dropPort);
+}
+
+// A packet from an allowed player: to the game's socket it names.
+static void Deliver(DWORD accountId, const BYTE* buf, DWORD size) {
+    WORD dstPort, srcPort;
+    memcpy(&dstPort, buf + 2, 2);
+    memcpy(&srcPort, buf + 4, 2);
+    if (!IsGamePort(dstPort)) {
+        if (InterlockedIncrement(&g_dropPort) <= kDiagErrors)
+            OverrideLog("!! p2p packet from %lu to port %u, which is not the game's: dropped", accountId, ntohs(dstPort));
+        return;
+    }
+    RememberPeer(accountId);
+    DWORD ip = VirtualIpFor(accountId);
+    LONG index = 0;
+    AcquireSRWLockExclusive(&g_lock);
+    if (Peer* p = FindPeer(ip)) {
+        index = ++p->recv;
+        p->bytesRecv += size - kP2PHeader;
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    if (index && index <= DiagPackets())
+        LogPacket("in", index, accountId, dstPort, srcPort, buf + kP2PHeader, (int)size - kP2PHeader);
+    Inject(dstPort, ip, srcPort, buf + kP2PHeader, size - kP2PHeader);
+}
+
+static void DropStranger(DWORD accountId, DWORD size) {
+    if (InterlockedIncrement(&g_dropStranger) <= kDiagErrors)
+        OverrideLog("!! p2p packet from %lu, who is not in our game: dropped (%lu bytes)", accountId, size);
+}
+
+// Waiting packets: delivered once their sender is allowed, dropped after kPendingMs. Order per sender is kept.
+static void PumpPending() {
+    DWORD now = GetTickCount();
+    int kept = 0;
+    for (int i = 0; i < g_pendingCount; i++) {
+        Pending& p = g_pending[i];
+        if (NetAllowed(p.accountId)) Deliver(p.accountId, p.data, p.size);
+        else if (now - p.tick >= kPendingMs) DropStranger(p.accountId, p.size);
+        else {
+            if (kept != i) g_pending[kept] = p;
+            kept++;
+        }
+    }
+    g_pendingCount = kept;
 }
 
 void NetPumpReceive(const SteamApi& s) {
     static DWORD lastStats = GetTickCount();
     DWORD size;
+    PumpPending();
     while (s.net->IsP2PPacketAvailable(&size, kChannel)) {
-        BYTE buf[4096];
+        static BYTE buf[4096];
         CSteamID from;
         if (!s.net->ReadP2PPacket(buf, sizeof(buf), &size, &from, kChannel)) break;
         WORD magic;
         memcpy(&magic, buf, 2);
-        if (size < (DWORD)kP2PHeader || magic != kP2PMagic) {
+        if (size < (DWORD)kP2PHeader || size > sizeof(buf) || magic != kP2PMagic) {
             if (InterlockedIncrement(&g_badMagic) <= (OrcsteamDiag() ? kDiagErrors : 0))
                 OverrideLog("!! p2p packet from %lu without our header (%lu bytes)", from.AccountId(), size);
             continue;
         }
         DWORD accountId = from.AccountId();
-        RememberPeer(accountId);
-        DWORD ip = VirtualIpFor(accountId);
-        LONG index = 0;
-        AcquireSRWLockExclusive(&g_lock);
-        if (Peer* p = FindPeer(ip)) {
-            index = ++p->recv;
-            p->bytesRecv += size - kP2PHeader;
+        if (NetAllowed(accountId)) {
+            Deliver(accountId, buf, size);
+        } else if (g_pendingCount < kPendingMax) {
+            Pending& p = g_pending[g_pendingCount++];
+            p.accountId = accountId;
+            p.tick = GetTickCount();
+            p.size = size;
+            memcpy(p.data, buf, size);
+        } else {
+            DropStranger(accountId, size);
         }
-        ReleaseSRWLockExclusive(&g_lock);
-        WORD dstPort, srcPort;
-        memcpy(&dstPort, buf + 2, 2);
-        memcpy(&srcPort, buf + 4, 2);
-        if (index && index <= DiagPackets())
-            LogPacket("in", index, accountId, dstPort, srcPort, buf + kP2PHeader, (int)size - kP2PHeader);
-        Inject(dstPort, ip, srcPort, buf + kP2PHeader, size - kP2PHeader);
+    }
+    // Voice copies for enemies (voice.cpp, channel 1): not read with voice off, so they would pile up in Steam.
+    if (!VoiceReadsDirect()) {
+        BYTE buf[1500];
+        CSteamID from;
+        while (s.net->IsP2PPacketAvailable(&size, 1) && s.net->ReadP2PPacket(buf, sizeof(buf), &size, &from, 1)) {
+        }
     }
     if (GetTickCount() - lastStats >= (OrcsteamDiag() ? kDiagStatsEveryMs : kStatsEveryMs)) {
         LogStats(s);

@@ -9,10 +9,11 @@
 #include <windows.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include "names.h"
 #include "overrides.h"
 
-static const char kVersion[] = "1.5";
+static const char kVersion[] = "1.6";
 static const LONG kVerboseCalls = 40;  // traced lines per ordinal, then only counted
 static const int kMaxDepth = 64;       // per-thread nesting of traced calls
 static const DWORD kSummaryEveryMs = 15000;
@@ -263,6 +264,56 @@ void OrcsteamIniString(const char* key, const char* fallback, char* out, unsigne
     GetPrivateProfileStringA("orcsteam", key, fallback, out, cap, g_iniPath);
 }
 
+// Keeps the file's comments and other lines; makes the file if there is none.
+void OrcsteamIniSet(const char* key, const char* value) {
+    if (!WritePrivateProfileStringA("orcsteam", key, value, g_iniPath))
+        OverrideLog("!! settings: could not write %s=%s to orcsteam.ini (error %lu)", key, value, GetLastError());
+    else
+        OverrideLog("settings: %s=%s", key, value);
+}
+
+// Key names for voice_key and settings_key.
+static const struct { const char* name; int vk; } kKeyNames[] = {
+    {"mouse3", VK_MBUTTON}, {"mouse4", VK_XBUTTON1}, {"mouse5", VK_XBUTTON2}, {"capslock", VK_CAPITAL},
+    {"alt", VK_MENU},       {"ctrl", VK_CONTROL},    {"shift", VK_SHIFT},     {"tab", VK_TAB},
+    {"space", VK_SPACE},
+};
+
+int OrcsteamParseKey(const char* name) {
+    if (!name[0]) return 0;
+    if (!name[1] && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= '0' && name[0] <= '9'))) return name[0];
+    if (!name[1] && name[0] >= 'a' && name[0] <= 'z') return name[0] - 'a' + 'A';
+    if ((name[0] == 'F' || name[0] == 'f') && name[1] >= '1' && name[1] <= '9') {
+        int n = atoi(name + 1);
+        if (n >= 1 && n <= 12) return VK_F1 + n - 1;
+    }
+    if (name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) return (int)strtoul(name, nullptr, 16) & 0xFF;
+    for (const auto& k : kKeyNames)
+        if (_stricmp(name, k.name) == 0) return k.vk;
+    return -1;
+}
+
+void OrcsteamKeyName(int vk, char* out, unsigned long cap) {
+    if (!vk) {
+        out[0] = 0;
+        return;
+    }
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        _snprintf_s(out, cap, _TRUNCATE, "%c", vk);
+        return;
+    }
+    if (vk >= VK_F1 && vk <= VK_F12) {
+        _snprintf_s(out, cap, _TRUNCATE, "F%d", vk - VK_F1 + 1);
+        return;
+    }
+    for (const auto& k : kKeyNames)
+        if (k.vk == vk) {
+            strncpy_s(out, cap, k.name, _TRUNCATE);
+            return;
+        }
+    _snprintf_s(out, cap, _TRUNCATE, "0x%02X", vk & 0xFF);
+}
+
 static bool g_diag;
 
 bool OrcsteamDiag() { return g_diag; }
@@ -298,6 +349,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         ApplyOverrides(kInviteOverrides, kInviteOverrideCount);
         ApplyOverrides(kCompatOverrides, kCompatOverrideCount);
         ApplyOverrides(kVoiceOverrides, kVoiceOverrideCount);
+        ApplyOverrides(kLeaderboardOverrides, kLeaderboardOverrideCount);
 
         char path[MAX_PATH];
         ModuleDir(inst, path, MAX_PATH);

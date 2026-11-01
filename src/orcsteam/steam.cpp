@@ -24,13 +24,20 @@ static volatile LONG g_ready;
 static volatile LONG g_stop;
 static HANDLE g_pump;
 
-// Accept P2P sessions from anyone who talks to us: the game itself decides who may join.
+// P2P sessions only from players of our game (net.cpp NetAllowed). Someone who joins our lobby a moment
+// later is accepted by SessionsPump (NetAcceptPeer for every lobby member), so a refusal here is not final.
 class P2PRequestCallback : public CCallbackBase {
 public:
     void Run(void* param) override {
         const P2PSessionRequest_t* req = (const P2PSessionRequest_t*)param;
+        DWORD account = req->m_steamIDRemote.AccountId();
+        if (!NetAllowed(account)) {
+            static LONG logged;
+            if (InterlockedIncrement(&logged) <= 20) OverrideLog("p2p: session request from %lu ignored: not in our game", account);
+            return;
+        }
         if (g_api.net) g_api.net->AcceptP2PSessionWithUser(req->m_steamIDRemote);
-        OverrideLog("p2p: accepted session from %08lX", req->m_steamIDRemote.AccountId());
+        OverrideLog("p2p: accepted session from %lu", account);
     }
     void Run(void* param, bool, SteamAPICall_t) override { Run(param); }
     int GetCallbackSizeBytes() override { return sizeof(P2PSessionRequest_t); }
@@ -99,6 +106,7 @@ static DWORD WINAPI PumpThread(LPVOID) {
         if (now - lastSessions >= kSessionsPumpMs) {
             SessionsPump(g_api);
             InvitesPump(g_api);
+            LeaderboardsPump(g_api);
             SpatialTick();
             GameTweaksTick();
             lastSessions = now;
@@ -120,8 +128,9 @@ const SteamApi* Steam() {
     Getter net = (Getter)GetProcAddress(dll, "SteamNetworking");
     Getter utils = (Getter)GetProcAddress(dll, "SteamUtils");
     if (!user || !friends || !mm || !net || !utils) return nullptr;
+    Getter stats = (Getter)GetProcAddress(dll, "SteamUserStats");
     SteamApi api = {(ISteamUser016*)user(), (ISteamFriends009*)friends(), (ISteamMatchmaking008*)mm(),
-                    (ISteamNetworking005*)net(), (ISteamUtils005*)utils()};
+                    (ISteamNetworking005*)net(), (ISteamUtils005*)utils(), stats ? (ISteamUserStats010*)stats() : nullptr};
     if (!api.user || !api.friends || !api.mm || !api.net || !api.utils) return nullptr;  // SteamAPI_Init not done yet
 
     bool first = false;

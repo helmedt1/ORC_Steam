@@ -1,4 +1,4 @@
-orcsteam 1.5 - online play for Resident Evil: Operation Raccoon City over Steam
+orcsteam 1.6 - online play for Resident Evil: Operation Raccoon City over Steam
 ==============================================================================
 
 The PC version was built on Games for Windows Live, which is gone. orcsteam is a
@@ -54,7 +54,10 @@ all six maps are not tested yet - reports welcome.
 
 
 SETTINGS (optional)
-Create orcsteam.ini next to xlive.dll in the game folder:
+In the game: press F10 for the settings panel (arrow keys to choose and change, Enter to set
+the push-to-talk key, Esc to close). It writes orcsteam.ini; options marked * work after
+restarting the game. While the panel is open the game does not get your keys and mouse.
+Or create orcsteam.ini next to xlive.dll in the game folder yourself:
     [orcsteam]
     lobby=friends
 - lobby=friends: games you host are visible only to your Steam friends and people
@@ -72,21 +75,50 @@ Create orcsteam.ini next to xlive.dll in the game folder:
 - voice_far=20: from which distance the radio takes over (default 20).
 - voice_radio=0: no radio - far teammates fade out completely.
 - voice_reverb=0: no echo.
+- voice_enemy=0: do not hear enemies in versus modes. By default you hear an enemy only
+  close by (no radio), and they hear you; both need this version of the mod.
+- voice_enemy_far=15: from which distance enemies are silent (default 15).
+- menu_games=0: hide the list of open games in the main menu. The list (top right) shows other
+  players' public games with a free place, also missions already under way (grey; joining those
+  does not always work yet); Ctrl+1, Ctrl+2... joins one.
+- settings_key=F9: the key for the settings panel (default F10; same names as voice_key).
+- accept_all=1: accept network traffic from any Steam user, as before 1.6. By default only
+  players of your game get through (protection); use this only if joining stops working.
+- voice_overlay=0: hide the list of who is talking (a microphone and the Steam name at the left
+  of the screen, yours too while you talk).
 - skip_intro=1: skip the logos and the NVIDIA movie at startup, straight to the press-start screen.
 - fov=120: camera field of view in percent of the game's own (50-200, default 100). 120 = 20% wider.
+- sprint_zoom=0: the camera does not zoom out while sprinting (keeps the walking field of view).
+- sprint_wobble=0: no camera wobble while sprinting.
+- bloom=0: no bloom (the glow around bright light).
+  These three follow ShadowAng's tweaking tutorial (ModDB), done here without editing game files.
 - nemesis=1: the Nemesis versus mode (experimental, see NEMESIS MODE).
 
 
 TESTED
 Co-op campaign with 2 and 4 players: search, invites, "Join game", start from an
-invite, host change. Nemesis mode with 4 players (a short game). Not tested yet: the
-other versus modes.
+invite, host change. Nemesis mode with 4 players (a short game). Leaderboards after
+co-op missions. Not tested yet: the other versus modes.
 Voice chat and spatial voice are beta: tested with 2 and 4 players. If something sounds
 wrong, please send orcsteam.log (preferably with diag=1 in orcsteam.ini) and describe it.
 
-Known issue: after a host change, a player who left cannot rejoin the same mission
-through "Join game"; they get in once the new host starts the next mission.
+Known issues: after a host change, a player who left cannot rejoin the same mission
+through "Join game"; they get in once the new host starts the next mission. Joining a
+mission already under way does not always work.
 
+
+WHAT'S NEW IN 1.6
+- Leaderboards work again, kept in Steam (see LEADERBOARDS).
+- F10: settings panel in the game (see SETTINGS); push-to-talk key, voice volume, who is
+  talking and the open games list change at once.
+- Main menu: other players' open games at the top right, also missions under way;
+  Ctrl+1, Ctrl+2... joins one (menu_games=0 hides it).
+- Who is talking is shown at the left of the screen (voice_overlay=0 hides it).
+- Versus: you hear an enemy close by (up to 15 m, no radio); voice_enemy=0 turns it off.
+- Protection: only players of your game get network traffic through (accept_all=1 for the old way).
+- skip_intro=1 really skips the logos now.
+- sprint_zoom=0, sprint_wobble=0, bloom=0 (after ShadowAng's tutorial on ModDB).
+- voice=0 also turns spatial voice off.
 
 WHAT'S NEW IN 1.5
 - Nemesis mode (experimental): nemesis=1 shows the Xbox-only versus mode, see NEMESIS MODE.
@@ -115,8 +147,13 @@ WHAT'S NEW IN 1.2
 - The fourth player no longer drops out of the Steam lobby 2 minutes after joining.
 - diag=1 setting for a detailed network log.
 
+LEADERBOARDS
+The in-game leaderboards work again, kept in Steam leaderboards of the game. After a mission
+your totals are sent (only yours); the menu shows the top and your own place. Players who
+never played with this version of the mod are not on them.
+
 NOT SUPPORTED
-Leaderboards, achievements (the old service is gone; nothing is sent).
+Achievements (the old service is gone; nothing is sent).
 
 
 SAVES

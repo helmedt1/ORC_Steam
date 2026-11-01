@@ -172,6 +172,57 @@ public:
     virtual bool GetAPICallResult(SteamAPICall_t call, void* out, int size, int callbackId, bool* failed) = 0;  // 13
 };
 
+typedef uint64 SteamLeaderboard_t;
+typedef uint64 SteamLeaderboardEntries_t;
+enum { kLeaderboardSortDescending = 2 };
+enum { kLeaderboardDisplayNumeric = 1 };
+enum { kLeaderboardGlobal = 0, kLeaderboardGlobalAroundUser = 1, kLeaderboardFriends = 2 };
+enum { kLeaderboardUploadForceUpdate = 2 };
+
+#pragma pack(push, 8)
+struct LeaderboardEntry_t { CSteamID steamIDUser; int nGlobalRank; int nScore; int cDetails; uint64 hUGC; };
+#pragma pack(pop)
+
+// STEAMUSERSTATS_INTERFACE_VERSION010 (the game's steam_api.dll); declared in full up to UploadLeaderboardScore,
+// overloads in the SDK's order (MSVC then lays them out as Valve's build does). DownloadLeaderboardEntriesForUsers
+// is there (27): without it UploadLeaderboardScore landed on GetDownloadedLeaderboardEntry and steamclient wrote
+// through the score as a pointer (tester's crash 01.11, write to 0x3F2 with the score 1002 = 0x3EA in edi).
+class ISteamUserStats010 {
+public:
+    virtual bool RequestCurrentStats() = 0;
+    virtual bool GetStat(const char*, int*) = 0;
+    virtual bool GetStat(const char*, float*) = 0;
+    virtual bool SetStat(const char*, int) = 0;
+    virtual bool SetStat(const char*, float) = 0;
+    virtual bool UpdateAvgRateStat(const char*, float, double) = 0;
+    virtual bool GetAchievement(const char*, bool*) = 0;
+    virtual bool SetAchievement(const char*) = 0;
+    virtual bool ClearAchievement(const char*) = 0;
+    virtual bool GetAchievementAndUnlockTime(const char*, bool*, DWORD*) = 0;
+    virtual bool StoreStats() = 0;
+    virtual int GetAchievementIcon(const char*) = 0;
+    virtual const char* GetAchievementDisplayAttribute(const char*, const char*) = 0;
+    virtual bool IndicateAchievementProgress(const char*, DWORD, DWORD) = 0;
+    virtual SteamAPICall_t RequestUserStats(CSteamID) = 0;
+    virtual bool GetUserStat(CSteamID, const char*, int*) = 0;
+    virtual bool GetUserStat(CSteamID, const char*, float*) = 0;
+    virtual bool GetUserAchievement(CSteamID, const char*, bool*) = 0;
+    virtual bool GetUserAchievementAndUnlockTime(CSteamID, const char*, bool*, DWORD*) = 0;
+    virtual bool ResetAllStats(bool) = 0;
+    virtual SteamAPICall_t FindOrCreateLeaderboard(const char* name, int sortMethod, int displayType) = 0;
+    virtual SteamAPICall_t FindLeaderboard(const char* name) = 0;
+    virtual const char* GetLeaderboardName(SteamLeaderboard_t board) = 0;
+    virtual int GetLeaderboardEntryCount(SteamLeaderboard_t board) = 0;
+    virtual int GetLeaderboardSortMethod(SteamLeaderboard_t board) = 0;
+    virtual int GetLeaderboardDisplayType(SteamLeaderboard_t board) = 0;
+    virtual SteamAPICall_t DownloadLeaderboardEntries(SteamLeaderboard_t board, int request, int start, int end) = 0;  // 26
+    virtual SteamAPICall_t DownloadLeaderboardEntriesForUsers(SteamLeaderboard_t board, CSteamID* users, int count) = 0;  // 27
+    virtual bool GetDownloadedLeaderboardEntry(SteamLeaderboardEntries_t entries, int index, LeaderboardEntry_t* entry,
+                                               int* details, int maxDetails) = 0;
+    virtual SteamAPICall_t UploadLeaderboardScore(SteamLeaderboard_t board, int method, int score, const int* details,
+                                                  int count) = 0;
+};
+
 // Callback payloads (Valve packs them to 8 on Windows).
 #pragma pack(push, 8)
 struct LobbyCreated_t { enum { k_iCallback = 513 }; int m_eResult; uint64 m_ulSteamIDLobby; };
@@ -184,6 +235,21 @@ struct LobbyChatUpdate_t {
     enum { k_iCallback = 506 };
     uint64 m_ulSteamIDLobby, m_ulSteamIDUserChanged, m_ulSteamIDMakingChange;
     DWORD m_rgfChatMemberStateChange;  // 1 entered, 2 left, 4 disconnected, 8 kicked, 0x10 banned
+};
+struct LeaderboardFindResult_t { enum { k_iCallback = 1104 }; SteamLeaderboard_t m_hSteamLeaderboard; BYTE m_bLeaderboardFound; };
+struct LeaderboardScoresDownloaded_t {
+    enum { k_iCallback = 1105 };
+    SteamLeaderboard_t m_hSteamLeaderboard;
+    SteamLeaderboardEntries_t m_hSteamLeaderboardEntries;
+    int m_cEntryCount;
+};
+struct LeaderboardScoreUploaded_t {
+    enum { k_iCallback = 1106 };
+    BYTE m_bSuccess;
+    SteamLeaderboard_t m_hSteamLeaderboard;
+    int m_nScore;
+    BYTE m_bScoreChanged;
+    int m_nGlobalRankNew, m_nGlobalRankPrevious;
 };
 struct P2PSessionState_t {
     BYTE m_bConnectionActive, m_bConnecting, m_eP2PSessionError, m_bUsingRelay;
@@ -199,6 +265,7 @@ struct SteamApi {
     ISteamMatchmaking008* mm;
     ISteamNetworking005* net;
     ISteamUtils005* utils;
+    ISteamUserStats010* stats;  // null if the game's steam_api.dll has none (leaderboards then stay empty)
 };
 
 // Null until the game has called SteamAPI_Init; starts the pump thread on first success.
@@ -219,3 +286,4 @@ void NetPumpReceive(const SteamApi& s);
 void SessionsPump(const SteamApi& s);
 void InvitesOnSteamReady(const SteamApi& s);  // once, under no lock
 void InvitesPump(const SteamApi& s);
+void LeaderboardsPump(const SteamApi& s);  // leaderboards.cpp

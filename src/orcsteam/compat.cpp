@@ -6,6 +6,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <stdio.h>
 #include <string.h>
 #include "xlive_types.h"
 #include "overrides.h"
@@ -32,6 +33,7 @@ static SOCKET WINAPI My_XSocketCreate(int af, int type, int protocol) {
 }
 static int WINAPI My_XSocketClose(SOCKET s) {
     if (OrcsteamDiag()) OverrideLog("socket %u closed", (unsigned)s);
+    NetGameSocketClosed(s);
     return closesocket(s);
 }
 static int WINAPI My_XSocketShutdown(SOCKET s, int how) { return shutdown(s, how); }
@@ -45,11 +47,12 @@ static int WINAPI My_XSocketGetSockOpt(SOCKET s, int level, int name, char* valu
 static int WINAPI My_XSocketGetSockName(SOCKET s, sockaddr* name, int* len) { return getsockname(s, name, len); }
 static int WINAPI My_XSocketBind(SOCKET s, const sockaddr* name, int len) {
     int r = bind(s, name, len);
+    int err = WSAGetLastError();
+    sockaddr_in a = {};
+    int alen = sizeof(a);
+    if (r == 0 && getsockname(s, (sockaddr*)&a, &alen) == 0) NetGameSocket(s, a.sin_port);  // players may send here
+    WSASetLastError(err);
     if (OrcsteamDiag()) {
-        int err = WSAGetLastError();
-        sockaddr_in a = {};
-        int alen = sizeof(a);
-        getsockname(s, (sockaddr*)&a, &alen);
         OverrideLog("socket %u bound to port %u%s (error %d)", (unsigned)s, ntohs(a.sin_port), r == 0 ? "" : " FAILED",
                     r == 0 ? 0 : err);
         WSASetLastError(err);
@@ -99,17 +102,6 @@ static DWORD WINAPI My_Ordinal5293(DWORD a, DWORD b, DWORD c, DWORD d, DWORD e) 
 static DWORD WINAPI My_XUserMuteListQuery(DWORD user, XUID xuid, BOOL* onList) {
     *onList = FALSE;
     return 0;
-}
-static DWORD WINAPI My_XUserCreateStatsEnumeratorByRank(DWORD title, DWORD rankStart, DWORD rows, DWORD numSpecs,
-                                                        const void* specs, DWORD* cbBuffer, HANDLE* ph) {
-    if (cbBuffer) *cbBuffer = 0;
-    *ph = INVALID_HANDLE_VALUE;
-    return 1;
-}
-static DWORD WINAPI My_XUserCreateStatsEnumeratorByXuid(DWORD title, XUID pivot, DWORD rows, DWORD numSpecs,
-                                                        const void* specs, DWORD* cbBuffer, HANDLE* ph) {
-    *ph = INVALID_HANDLE_VALUE;
-    return 1;
 }
 
 // ---- saves: "protected" data is stored as-is (the stub copied bytes, so existing saves stay readable) ----
@@ -232,8 +224,6 @@ const Override kCompatOverrides[] = {
     {5254, (void*)My_XCancelOverlapped},
     {5260, (void*)My_XShowSigninUI},
     {5278, (void*)My_XUserWriteAchievements},
-    {5284, (void*)My_XUserCreateStatsEnumeratorByRank},
-    {5286, (void*)My_XUserCreateStatsEnumeratorByXuid},
     {5293, (void*)My_Ordinal5293},
     {5310, (void*)My_XOnlineStartup},
     {5311, (void*)My_XOnlineCleanup},

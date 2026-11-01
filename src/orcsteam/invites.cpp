@@ -105,6 +105,8 @@ static void PostNotification(DWORD id, ULONG_PTR param) {
 
 static DWORD WINAPI My_XLiveInitializeEx(const void* info, DWORD version) {
     PostNotification(kNotifySigninChanged, 1);  // user 0 signed in
+    // XLIVE_INITIALIZE_INFO: cbSize, dwFlags, pD3D (the device), pD3DPP, ...
+    if (info && *(const DWORD*)info >= 12) OverlaySetDevice(((void* const*)info)[2]);
     return 0;
 }
 
@@ -283,7 +285,14 @@ void InvitesOnSteamReady(const SteamApi& steam) {
     }
 }
 
+static volatile LONGLONG g_menuJoin;  // a game picked from the open games in the main menu
+
+void InvitesJoinLobby(unsigned long long lobby) {
+    InterlockedExchange64(&g_menuJoin, (LONGLONG)lobby);
+}
+
 void InvitesPump(const SteamApi& steam) {
+    if (uint64 picked = (uint64)InterlockedExchange64(&g_menuJoin, 0)) JoinFromSteam(picked, "picked in the menu");
     // Self-test hook: Steam cannot deliver a join request to the lobby owner, so the test sets this instead.
     char testLobby[32];
     if (GetEnvironmentVariableA("ORCSTEAM_TEST_JOIN", testLobby, sizeof(testLobby))) {
@@ -371,7 +380,10 @@ static DWORD WINAPI My_XEnumerate(HANDLE h, void* buffer, DWORD cbBuffer, DWORD*
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
-    if (!e) {  // any other enumerator (stats, etc.) is always empty
+    if (!e) {  // a leaderboard enumerator, else something always empty
+        bool ours = false;
+        DWORD r = LeaderboardsEnumerate(h, buffer, cbBuffer, itemsReturned, ov, &ours);
+        if (ours) return r;
         if (itemsReturned) *itemsReturned = 0;
         return ERROR_NO_MORE_FILES;
     }

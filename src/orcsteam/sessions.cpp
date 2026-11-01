@@ -17,6 +17,7 @@ static const int kMaxMembers = 16;
 static const int kMaxContexts = 8;
 static const int kMaxProperties = 16;
 static const int kMaxFound = 64;
+static const DWORD kMaxSlots = 16;
 static const DWORD kSyncSearchTimeoutMs = 8000;
 static const char kLobbyTag[] = "orcsteam";
 static const char kLobbyVersion[] = "1";
@@ -71,6 +72,7 @@ struct Session {
     Attributes attrs;
     uint64 lobby;  // Steam lobby id, 0 if none (yet)
     DWORD lobbyMembersSeen;  // checksum of the lobby's member list, logged when it changes
+    uint64 voiceCopiesSet;   // lobby where our member data "ovd" was set
     bool publishPending;     // lobby data must be (re)written once we own the lobby (after a host change)
 };
 
@@ -224,14 +226,18 @@ static void ParseAttrs(const char* ctx, const char* props, Attributes& a) {
         unsigned long id;
         long long value;
         if (sscanf_s(p, "%lX=%lld", &id, &value) != 2) break;
+        p = strchr(p, ';');
+        if (p) p++;
+        // Only numbers, as our hosts write them: a string or blob type from someone else's lobby would make the
+        // game follow "value" as a pointer.
+        BYTE type = (BYTE)(id >> 28);
+        if (type != kDataInt32 && type != kDataInt64) continue;
         XUSER_PROPERTY& prop = a.properties[a.propertyCount++];
         memset(&prop, 0, sizeof(prop));
         prop.dwPropertyId = id;
-        prop.value.type = (BYTE)(id >> 28);
-        if (prop.value.type == kDataInt64) prop.value.i64Data = value;
+        prop.value.type = type;
+        if (type == kDataInt64) prop.value.i64Data = value;
         else prop.value.nData = (LONG)value;
-        p = strchr(p, ';');
-        if (p) p++;
     }
 }
 
@@ -338,10 +344,70 @@ static void LeaveLobbyOf(Session& s) {  // caller holds g_lock
     s.lobby = 0;
 }
 
+static void BrowsePump(const SteamApi& steam);
+
+// diag=1: what the game's matchmaking manager ([0xFF24CC]) is doing, to see why joining a mission under way fails.
+// The menu's "joining failed" comes from its task at +ED8 (done flag +0Dh, result +10h, 0x49E600); +EE4 is
+// another task, +14h its state, +EECh a flag checked first (0x49E580). Logged when anything changes.
+static void JoinDiagTick() {
+    if (!OrcsteamDiag()) return;
+    static DWORD last[9];
+    DWORD now[9] = {};
+    BYTE* base = (BYTE*)GetModuleHandleA(nullptr);
+    __try {
+        BYTE* mgr = *(BYTE**)(base + (0xFF24CC - 0x400000));
+        if (!mgr) return;
+        now[0] = *(DWORD*)(mgr + 0x14);
+        now[1] = *(BYTE*)(mgr + 0xEEC);
+        now[2] = *(DWORD*)(mgr + 0xEE8);
+        for (int t = 0; t < 2; t++) {
+            BYTE* task = *(BYTE**)(mgr + (t ? 0xEE4 : 0xED8));
+            if (!task) continue;
+            now[3 + t * 3] = **(DWORD**)task - (DWORD)base + 0x400000;  // vtable, as in the exe on disk
+            now[4 + t * 3] = task[0x0D];
+            now[5 + t * 3] = *(DWORD*)(task + 0x10);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (!memcmp(now, last, sizeof(now))) return;
+    memcpy(last, now, sizeof(now));
+    OverrideLog("join diag: state %lu, flag %lu, value %lX; task ED8 vt %06lX done %lu result %lX; task EE4 vt %06lX done %lu "
+                "result %lX", now[0], now[1], now[2], now[3], now[4], now[5], now[6], now[7], now[8]);
+}
+
+// Lobby member data "ovd"="1": this player's orcsteam reads the voice copies on P2P channel 1 (1.6+). A 1.5 player
+// has no reader there, so copies sent to them would only pile up in their Steam.
+static const char kVoiceCopiesKey[] = "ovd";
+
+static SRWLOCK g_peersLock = SRWLOCK_INIT;
+static unsigned long g_peers[16];  // everyone else in our session lobbies, refreshed by SessionsPump
+static bool g_peerCopies[16];      // ...and whether they take voice copies
+static int g_peerCount;
+
+int SessionPeers(unsigned long* out, int max) {
+    AcquireSRWLockShared(&g_peersLock);
+    int n = g_peerCount < max ? g_peerCount : max;
+    memcpy(out, g_peers, n * sizeof(out[0]));
+    ReleaseSRWLockShared(&g_peersLock);
+    return n;
+}
+
+int SessionVoiceCopyPeers(unsigned long* out, int max) {
+    AcquireSRWLockShared(&g_peersLock);
+    int n = 0;
+    for (int i = 0; i < g_peerCount && n < max; i++)
+        if (g_peerCopies[i]) out[n++] = g_peers[i];
+    ReleaseSRWLockShared(&g_peersLock);
+    return n;
+}
+
 void SessionsPump(const SteamApi& steam) {
     // Accept P2P from everyone in our lobbies (the P2P request callback covers the rest).
     DWORD accounts[64];
+    bool copies[64];
     int n = 0;
+    bool readsCopies = VoiceReadsDirect();
     Lock();
     for (Session& s : g_sessions) {
         if (!s.handle || !s.lobby) continue;
@@ -350,7 +416,14 @@ void SessionsPump(const SteamApi& steam) {
         int first = n;
         DWORD sum = (DWORD)members * 0x9E3779B1u;
         for (int i = 0; i < members && n < 64; i++) {
-            accounts[n] = steam.mm->GetLobbyMemberByIndex(lobby, i).AccountId();
+            CSteamID member = steam.mm->GetLobbyMemberByIndex(lobby, i);
+            copies[n] = steam.mm->GetLobbyMemberData(lobby, member, kVoiceCopiesKey)[0] == '1';
+            accounts[n] = member.AccountId();
+            if (accounts[n] == LocalAccountId() && readsCopies && !copies[n] && s.voiceCopiesSet != s.lobby) {
+                s.voiceCopiesSet = s.lobby;  // once per lobby; Steam may show it back a little later
+                steam.mm->SetLobbyMemberData(lobby, kVoiceCopiesKey, "1");
+                OverrideLog("lobby %016llX: we take voice copies (member data %s=1)", s.lobby, kVoiceCopiesKey);
+            }
             sum += accounts[n++] * 2654435761u;
         }
         if (sum != s.lobbyMembersSeen) {
@@ -375,6 +448,23 @@ void SessionsPump(const SteamApi& steam) {
     }
     Unlock();
     for (int i = 0; i < n; i++) NetAcceptPeer(accounts[i]);
+    AcquireSRWLockExclusive(&g_peersLock);
+    g_peerCount = 0;
+    for (int i = 0; i < n && g_peerCount < 16; i++) {
+        bool seen = accounts[i] == LocalAccountId();
+        for (int j = 0; j < g_peerCount && !seen; j++) {
+            if (g_peers[j] != accounts[i]) continue;
+            seen = true;
+            g_peerCopies[j] = g_peerCopies[j] || copies[i];  // in two lobbies: either says so
+        }
+        if (!seen) {
+            g_peerCopies[g_peerCount] = copies[i];
+            g_peers[g_peerCount++] = accounts[i];
+        }
+    }
+    ReleaseSRWLockExclusive(&g_peersLock);
+    BrowsePump(steam);
+    JoinDiagTick();
 }
 
 void ActiveSessionKid(XNKID* kid) {
@@ -662,8 +752,10 @@ void RegisterFoundLobby(const XNKID& kid, uint64 lobby) {
     Unlock();
 }
 
+// Leaderboards (leaderboards.cpp): our own scores go to Steam, everyone else's are theirs to upload.
 static DWORD WINAPI My_XSessionWriteStats(HANDLE h, XUID xuid, DWORD numViews, const void* views, XOVERLAPPED* ov) {
-    return Complete(ov, ERROR_SUCCESS);  // no leaderboards
+    LeaderboardsWrite(xuid, numViews, views);
+    return Complete(ov, ERROR_SUCCESS);
 }
 
 // ---- search ----
@@ -710,6 +802,8 @@ static void OnLobbyList(void* ctx, const void* result, bool failed) {
         DWORD pub = (DWORD)atoi(steam->mm->GetLobbyData(lobby, "pub"));
         DWORD priv = (DWORD)atoi(steam->mm->GetLobbyData(lobby, "priv"));
         DWORD filled = (DWORD)atoi(steam->mm->GetLobbyData(lobby, "filled"));
+        if (pub > kMaxSlots) pub = kMaxSlots;  // someone else's lobby: the game's own sessions have at most 8
+        if (priv > kMaxSlots) priv = kMaxSlots;
         if (filled > pub) filled = pub;
 
         XSESSION_SEARCHRESULT& res = out[count];
@@ -811,6 +905,128 @@ static DWORD WINAPI My_XSessionSearch(DWORD procedureIndex, DWORD userIndex, DWO
     return ERROR_SUCCESS;
 }
 
+// ---- open games, for the main menu (overlay.cpp) ----
+// The same Steam list the game's search asks for (only orcsteam=1, worldwide), so one answering the other's
+// request does no harm. Asked every kBrowseEveryMs while we are in the menus: not in a game's lobby and no
+// character of ours in the world. Friends-only lobbies are not listed by Steam at all. Only games with a free
+// place; those waiting in the lobby first, then missions under way (joining those does not work reliably yet,
+// see NOTES). Ctrl+1..8 joins one the way Steam's "Join game" does (invites.cpp).
+
+static const DWORD kBrowseEveryMs = 30000, kBrowseStaleMs = 90000, kJoiningShownMs = 15000;
+static BrowseGame g_browse[kBrowseMax];
+static int g_browseCount;
+static DWORD g_browseTick;  // when the list arrived, 0 = never
+static bool g_browsePending, g_inMenus;  // g_inMenus: in the menus for a moment (pump thread decides)
+static char g_joiningHost[16];
+static DWORD g_joiningTick;
+
+static void OnBrowseList(void* ctx, const void* result, bool failed) {
+    const SteamApi* steam = Steam();
+    const LobbyMatchList_t* r = (const LobbyMatchList_t*)result;
+    BrowseGame games[kBrowseMax];
+    int n = 0;
+    DWORD found = (!failed && r && steam) ? r->m_nLobbiesMatching : 0;
+    for (int pass = 0; pass < 2; pass++)  // waiting in the lobby, then under way
+    for (DWORD i = 0; i < found && n < kBrowseMax; i++) {
+        CSteamID lobby = steam->mm->GetLobbyByIndex((int)i);
+        XSESSION_INFO info;
+        if (!Unhex(steam->mm->GetLobbyData(lobby, "info"), &info, sizeof(info))) continue;
+        if (XnAddrAccountId(&info.hostAddress) == LocalAccountId()) continue;
+        bool started = steam->mm->GetLobbyData(lobby, "started")[0] == '1';
+        if (started != (pass == 1)) continue;
+        BrowseGame& g = games[n];
+        memset(&g, 0, sizeof(g));
+        g.started = started;
+        g.mode = (DWORD)atoi(steam->mm->GetLobbyData(lobby, "mode"));
+        g.slots = (DWORD)atoi(steam->mm->GetLobbyData(lobby, "pub"));
+        g.filled = (DWORD)steam->mm->GetNumLobbyMembers(lobby);
+        if (g.slots > kMaxSlots) g.slots = kMaxSlots;
+        if (!g.slots || g.filled >= g.slots) continue;  // full
+        g.lobby = lobby.v;
+        SteamNameToGamertag(steam->mm->GetLobbyData(lobby, "name"), g.host, sizeof(g.host));  // as the game shows it
+        if (!g.host[0]) strcpy_s(g.host, "Player");
+        n++;
+    }
+    Lock();
+    memcpy(g_browse, games, n * sizeof(games[0]));
+    g_browseCount = n;
+    g_browseTick = GetTickCount() | 1;
+    g_browsePending = false;
+    Unlock();
+    static int lastLogged = -1;
+    if (n != lastLogged) {
+        lastLogged = n;
+        int underWay = 0;
+        for (int i = 0; i < n; i++) underWay += games[i].started ? 1 : 0;
+        OverrideLog("browse: %d open game(s) of other players, %d of them under way", n, underWay);
+    }
+}
+
+static bool InMenus() {
+    if (!SpatialActive()) return false;  // without the Wwise hooks we cannot tell a menu from a level
+    SpatialPoint me;
+    if (SpatialLocalCharacter(&me)) return false;
+    for (const Session& s : g_sessions)  // caller holds g_lock
+        if (s.handle && s.lobby) return false;
+    return true;
+}
+
+// Pump thread, every 250 ms.
+static void BrowsePump(const SteamApi& steam) {
+    static DWORD menuSince;
+    DWORD now = GetTickCount();
+    Lock();
+    bool menus = InMenus();
+    if (!menus) menuSince = 0;
+    else if (!menuSince) menuSince = now | 1;
+    g_inMenus = menus && now - menuSince > 2000;  // a moment first: a level loading looks the same for a second
+    bool ask = g_inMenus && !g_search.active && !g_browsePending && (!g_browseTick || now - g_browseTick >= kBrowseEveryMs);
+    if (ask) g_browsePending = true;
+    // Ctrl+number: join that game (only while our window is in front).
+    static bool wasDown[kBrowseMax];
+    uint64 join = 0;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    bool ctrl = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_CONTROL) & 0x8000);
+    for (int i = 0; i < kBrowseMax; i++) {
+        bool down = ctrl && (GetAsyncKeyState('1' + i) & 0x8000);
+        if (down && !wasDown[i] && g_inMenus && i < g_browseCount && g_browseTick && now - g_browseTick < kBrowseStaleMs &&
+            now - g_joiningTick >= kJoiningShownMs) {
+            join = g_browse[i].lobby;
+            strcpy_s(g_joiningHost, g_browse[i].host);
+            g_joiningTick = now | 1;
+        }
+        wasDown[i] = down;
+    }
+    Unlock();
+    if (join) {
+        OverrideLog("browse: joining %s's game, lobby %016llX", g_joiningHost, join);
+        InvitesJoinLobby(join);
+    }
+    if (!ask) return;
+    steam.mm->AddRequestLobbyListStringFilter(kLobbyTag, kLobbyVersion, kLobbyCompareEqual);
+    steam.mm->AddRequestLobbyListDistanceFilter(kLobbyDistanceWorldwide);
+    steam.mm->AddRequestLobbyListResultCountFilter(kMaxFound);
+    SteamAsync(steam.mm->RequestLobbyList(), LobbyMatchList_t::k_iCallback, sizeof(LobbyMatchList_t), OnBrowseList, nullptr);
+}
+
+int SessionsOpenGames(BrowseGame* out, int max, char* joining, int joiningCap) {
+    int n = -1;
+    DWORD now = GetTickCount();
+    Lock();
+    joining[0] = 0;
+    if (g_inMenus) {
+        n = 0;
+        if (g_browseTick && now - g_browseTick < kBrowseStaleMs) {
+            n = g_browseCount < max ? g_browseCount : max;
+            memcpy(out, g_browse, n * sizeof(out[0]));
+        }
+        if (g_joiningTick && now - g_joiningTick < kJoiningShownMs) strncpy_s(joining, joiningCap, g_joiningHost, _TRUNCATE);
+    }
+    Unlock();
+    return n;
+}
+
 // ---- overlapped results and handles ----
 
 static DWORD WINAPI My_XGetOverlappedResult(XOVERLAPPED* ov, DWORD* result, BOOL wait) {
@@ -831,7 +1047,7 @@ static DWORD WINAPI My_XGetOverlappedExtendedError(XOVERLAPPED* ov) {
 }
 
 static BOOL WINAPI My_XCloseHandle(HANDLE h) {
-    if (InvitesCloseHandle(h)) return TRUE;
+    if (InvitesCloseHandle(h) || LeaderboardsCloseHandle(h)) return TRUE;
     Lock();
     Session* s = Find(h);
     if (s) {

@@ -161,6 +161,64 @@ static int TestInvite(HMODULE proxy, HMODULE api) {
     return fails;
 }
 
+// Leaderboards, read only: the top of view 63 like the game's menu asks for it (the Steam board is made if it is
+// not there yet). A synchronous XEnumerate waits for Steam, so the buffer must hold one READ_RESULTS.
+static int TestLeaderboardRead(HMODULE proxy) {
+    struct { DWORD view, n; WORD cols[64]; } spec = {63, 14};
+    for (WORD c = 0; c < 14; c++) spec.cols[c] = c + 1;
+    typedef DWORD(WINAPI * FnByRank)(DWORD, DWORD, DWORD, DWORD, const void*, DWORD*, HANDLE*);
+    typedef DWORD(WINAPI * FnEnum)(HANDLE, void*, DWORD, DWORD*, void*);
+    typedef BOOL(WINAPI * FnCloseH)(HANDLE);
+    DWORD cb = 0, items = 0;
+    HANDLE h = nullptr;
+    int fails = 0;
+    DWORD r = ((FnByRank)Ord(proxy, 5284))(0x43430FA1, 1, 10, 1, &spec, &cb, &h);
+    BYTE* buf = (BYTE*)calloc(1, cb ? cb : 1);
+    DWORD r2 = r ? r : ((FnEnum)Ord(proxy, 5256))(h, buf, cb, &items, nullptr);
+    DWORD r3 = r ? r : ((FnEnum)Ord(proxy, 5256))(h, buf, cb, &items, nullptr);  // only one page
+    DWORD views = *(DWORD*)buf;
+    BYTE* view = views ? *(BYTE**)(buf + 4) : nullptr;
+    DWORD total = view ? *(DWORD*)(view + 4) : 0, rows = view ? *(DWORD*)(view + 8) : 0;
+    printf("steam: leaderboard view 63: create r=%lu cb=%lu, enumerate r=%lu, then r=%lu, %lu row(s) of %lu\n", r, cb, r2, r3,
+           rows, total);
+    BYTE* row = view ? *(BYTE**)(view + 12) : nullptr;
+    for (DWORD i = 0; row && i < rows && i < 5; i++, row += 48)  // XUSER_STATS_ROW: rank +8, rating +16, name +24
+        printf("steam:   #%lu %s %lld\n", *(DWORD*)(row + 8), (const char*)(row + 24), *(LONGLONG*)(row + 16));
+    if (h) ((FnCloseH)Ord(proxy, 5251))(h);
+
+    // The same page again and the page after the end: both answered without Steam (see the log).
+    DWORD rows2[2] = {};
+    for (int k = 0; k < 2; k++) {
+        HANDLE hk = nullptr;
+        DWORD cbk = 0, itemsk = 0;
+        ((FnByRank)Ord(proxy, 5284))(0x43430FA1, k ? total + 1 : 1, 10, 1, &spec, &cbk, &hk);
+        BYTE* bk = (BYTE*)calloc(1, cbk ? cbk : 1);
+        DWORD start = GetTickCount();
+        if (hk) ((FnEnum)Ord(proxy, 5256))(hk, bk, cbk, &itemsk, nullptr);
+        BYTE* vk = *(DWORD*)bk ? *(BYTE**)(bk + 4) : nullptr;
+        rows2[k] = vk ? *(DWORD*)(vk + 8) : 0;
+        printf("steam: leaderboard %s: %lu row(s) in %lu ms\n", k ? "past the end" : "same page again", rows2[k], GetTickCount() - start);
+        if (hk) ((FnCloseH)Ord(proxy, 5251))(hk);
+        free(bk);
+    }
+    if (rows2[0] != rows || rows2[1]) fails++;
+
+    // Another player's entry (DownloadLeaderboardEntriesForUsers, vtable 27): someone with no entry, so no rows.
+    typedef DWORD(WINAPI * FnByXuid)(DWORD, ULONGLONG, DWORD, DWORD, const void*, DWORD*, HANDLE*);
+    HANDLE hx = nullptr;
+    DWORD cbx = 0, itemsx = 0;
+    DWORD rx = ((FnByXuid)Ord(proxy, 5286))(0x43430FA1, 0x0009000000000000ull | 12345, 1, 1, &spec, &cbx, &hx);
+    BYTE* bufx = (BYTE*)calloc(1, cbx ? cbx : 1);
+    DWORD rx2 = rx ? rx : ((FnEnum)Ord(proxy, 5256))(hx, bufx, cbx, &itemsx, nullptr);
+    BYTE* viewx = *(DWORD*)bufx ? *(BYTE**)(bufx + 4) : nullptr;
+    printf("steam: leaderboard for another player: create r=%lu, enumerate r=%lu, %lu row(s)\n", rx, rx2,
+           viewx ? *(DWORD*)(viewx + 8) : 0);
+    if (hx) ((FnCloseH)Ord(proxy, 5251))(hx);
+    free(bufx);
+    free(buf);
+    return (fails || r || r2 || r3 != ERROR_NO_MORE_FILES || views != 1 || rx || rx2 || !viewx) ? 1 : 0;
+}
+
 // Real Steam: host a matchmaking session (lobby must appear), then search (own lobby is skipped).
 static int TestSteam(HMODULE proxy) {
     HMODULE api = LoadLibraryA("steam_api.dll");
@@ -255,6 +313,7 @@ static int TestSteam(HMODULE proxy) {
     PumpFor(500);
 
     fails += TestInvite(proxy, api);  // api: the steam_api.dll module loaded above
+    fails += TestLeaderboardRead(proxy);
 
     typedef DWORD(WINAPI * FnUninit)();
     ((FnUninit)Ord(proxy, 5003))();

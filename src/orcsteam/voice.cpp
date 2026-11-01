@@ -15,7 +15,8 @@
 // (default: open mic with Steam's voice detection); voice_volume=<0..400> is a percentage for all voices
 // (on top of the automatic levelling);
 // voice_spatial=0 plays every voice flat (as 1.3); voice_near=<m> full volume up to here (5);
-// voice_far=<m> radio from here (20); voice_radio=0 lets far voices fade out instead; voice_reverb=0 no reverb.
+// voice_far=<m> radio from here (20); voice_radio=0 lets far voices fade out instead; voice_reverb=0 no reverb;
+// voice_enemy=0 does not hear (or send to) enemies close by; voice_enemy_far=<m> enemies silent from here (15).
 
 #define WIN32_LEAN_AND_MEAN
 #include "xlive_types.h"
@@ -39,6 +40,9 @@ static const int kMaxTalkers = 32;
 static const int kMaxSpeakers = 8;
 static const DWORD kTickMs = 10;  // short ticks keep each Steam chunk small
 static const DWORD kTalkingMs = 300;      // IsLocalTalking / IsRemoteTalking after the last voice data
+static const DWORD kShowTalkingMs = 500;  // on screen this long after the last voice data (overlay.cpp)
+static const DWORD kSilentRecordingMs = 1500;  // recording this long without any voice from Steam gets logged
+static const DWORD kNamesEveryMs = 1000;
 static const DWORD kSpeakerIdleMs = 30000;
 static const DWORD kStatsEveryMs = 60000;
 
@@ -65,7 +69,7 @@ static const DWORD kSpatialApplyMs = 50;
 
 // Placement.
 static const float kMinDistanceVolume = 0.08f;  // nearer than voice_far a voice never gets quieter than this
-static const float kRadioVolume = 1.3f;  // above 1: the band-pass takes away much of the voice's loudness
+static const float kRadioVolume = 1.6f;  // above 1: the band-pass takes away much of the voice's loudness
 static const float kRadioHysteresis = 0.85f;  // back from radio below voice_far * this
 static const float kRadioFrequency = 1800.0f, kRadioOneOverQ = 1.0f;
 static const float kPanFloor = 0.25f;  // the far ear still hears a little
@@ -75,6 +79,19 @@ static const float kWetMax = 0.45f;
 // "OFR1", piece id, index, count, then up to kFragData bytes; the listener joins them and decodes the whole.
 static const BYTE kFragTag[4] = {'O', 'F', 'R', '1'};
 static const DWORD kFragHeader = 7, kFragData = 300, kMaxFrags = 8;
+
+// Enemies nearby (PvP): the game sends voice only to the players its mode allows (versus: the own team; masks in
+// 0xACC0D0, policy object at [voice system+254h]). So every blob also goes straight to everyone in the match
+// lobby on our own P2P channel: "OVD1" + the same blob. A player whose voice also comes through the game is a
+// teammate and the copies are dropped; one heard only this way for kDecideMs is an enemy, played only close by
+// (no radio, silent past voice_enemy_far) as a separate speaker (kEnemyXuid + account).
+static const BYTE kDirectTag[4] = {'O', 'V', 'D', '1'};
+static const int kDirectChannel = 1;  // net.cpp has 0
+static const DWORD kDecideMs = 300;
+static const DWORD kTeamMemoryMs = 5000;  // heard through the game this recently: a teammate
+static const DWORD kPhraseGapMs = 1000;
+static const XUID kEnemyXuid = 0xEE00000000000000ull;
+static const int kMaxPeers = 16;
 
 // Steam's voice comes out quiet next to the game: each voice is levelled to about this RMS (of 32767),
 // boosted at most kMaxGain times, and never pushed past kPeakLimit.
@@ -88,18 +105,25 @@ static const DWORD kMaxQueuedMs = 400;
 static const int kBuffers = 16;
 static const DWORD kBufferSamples = 6000;  // 250 ms at 24 kHz
 
-struct Talker { XUID xuid; bool muted; DWORD lastHeard; };
+struct Talker { XUID xuid; bool muted; DWORD lastHeard; wchar_t name[kVoiceNameMax]; };  // name: Steam's, empty until known
 struct OutChunk { WORD len; BYTE data[kChunkMax]; };
 struct InBlob { XUID from; WORD len; BYTE data[kInBlobMax]; };  // len 0: the talker left, drop its speaker
 
+struct GameHeard { DWORD account, tick; };  // last voice through the game per player (game thread, under g_lock)
+struct DirectPeer { DWORD account, firstDirect, lastDirect; bool enemy; };  // voice thread only
+
 static SRWLOCK g_lock = SRWLOCK_INIT;
-static bool g_settingsRead, g_enabled, g_spatial, g_radio, g_reverbOn;
+static bool g_settingsRead, g_enabled, g_spatial, g_radio, g_reverbOn, g_enemyOn;
 static int g_key;  // virtual key for push-to-talk, 0 = open mic
-static float g_volume = 1.0f, g_near = 5.0f, g_far = 20.0f;
+static float g_volume = 1.0f, g_near = 5.0f, g_far = 20.0f, g_enemyFar = 15.0f;
+static GameHeard g_gameHeard[kMaxPeers];
+static DirectPeer g_directPeers[kMaxPeers];
+static volatile LONG g_directSent, g_directIn, g_enemyIn;
 static volatile LONG g_localActive;
 static volatile LONG g_lastLocalTalk;
 static Talker g_talkers[kMaxTalkers];
 static int g_talkerCount;
+static wchar_t g_selfName[kVoiceNameMax];
 static OutChunk g_out[kOutChunks];
 static int g_outHead, g_outCount;
 static InBlob g_in[kInBlobs];
@@ -118,23 +142,28 @@ static void Unlock() { ReleaseSRWLockExclusive(&g_lock); }
 
 // ---- settings ----
 
-static int ParseKey(const char* name) {
-    if (!name[0]) return 0;
-    if (!name[1] && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= '0' && name[0] <= '9'))) return name[0];
-    if (!name[1] && name[0] >= 'a' && name[0] <= 'z') return name[0] - 'a' + 'A';
-    if ((name[0] == 'F' || name[0] == 'f') && name[1] >= '1' && name[1] <= '9') {
-        int n = atoi(name + 1);
-        if (n >= 1 && n <= 12) return VK_F1 + n - 1;
+static volatile LONG g_volumeChanged;  // the voice thread puts g_volume on the mastering voice
+
+// The two that the in-game settings change on the fly.
+static void ReadKeyAndVolume(char* key, unsigned long cap) {
+    OrcsteamIniString("voice_key", "", key, cap);
+    int vk = OrcsteamParseKey(key);
+    if (vk < 0) {
+        OverrideLog("!! voice: unknown voice_key '%s', using open mic", key);
+        vk = 0;
     }
-    if (name[0] == '0' && (name[1] == 'x' || name[1] == 'X')) return (int)strtoul(name, nullptr, 16) & 0xFF;
-    static const struct { const char* name; int vk; } kNames[] = {
-        {"mouse3", VK_MBUTTON}, {"mouse4", VK_XBUTTON1}, {"mouse5", VK_XBUTTON2}, {"capslock", VK_CAPITAL},
-        {"alt", VK_MENU},       {"ctrl", VK_CONTROL},    {"shift", VK_SHIFT},     {"tab", VK_TAB},
-        {"space", VK_SPACE},
-    };
-    for (const auto& k : kNames)
-        if (_stricmp(name, k.name) == 0) return k.vk;
-    return -1;
+    g_key = vk;
+    int volume = OrcsteamIniInt("voice_volume", 100);
+    g_volume = (volume < 0 ? 0 : volume > 400 ? 400 : volume) / 100.0f;
+}
+
+void VoiceReloadSettings() {
+    if (!g_settingsRead) return;
+    char key[32];
+    ReadKeyAndVolume(key, sizeof(key));
+    InterlockedExchange(&g_volumeChanged, 1);
+    OverrideLog("voice: %s%s, volume %d%% (in-game settings)", g_key ? "push-to-talk key " : "open mic", g_key ? key : "",
+                (int)(g_volume * 100 + 0.5f));
 }
 
 static void ReadSettings() {
@@ -142,27 +171,24 @@ static void ReadSettings() {
     g_settingsRead = true;
     g_enabled = OrcsteamIniInt("voice", 1) != 0;
     char key[32];
-    OrcsteamIniString("voice_key", "", key, sizeof(key));
-    g_key = ParseKey(key);
-    if (g_key < 0) {
-        OverrideLog("!! voice: unknown voice_key '%s', using open mic", key);
-        g_key = 0;
-    }
-    int volume = OrcsteamIniInt("voice_volume", 100);
-    g_volume = (volume < 0 ? 0 : volume > 400 ? 400 : volume) / 100.0f;
-    g_spatial = OrcsteamIniInt("voice_spatial", 1) != 0;
+    ReadKeyAndVolume(key, sizeof(key));
+    g_spatial = g_enabled && OrcsteamIniInt("voice_spatial", 1) != 0;  // voice=0 turns the spatial part off too
     int nearM = OrcsteamIniInt("voice_near", 5), farM = OrcsteamIniInt("voice_far", 20);
     g_near = (float)(nearM < 1 ? 1 : nearM > 100 ? 100 : nearM);
     g_far = (float)(farM < nearM + 1 ? nearM + 1 : farM > 500 ? 500 : farM);
     g_radio = OrcsteamIniInt("voice_radio", 1) != 0;
     g_reverbOn = OrcsteamIniInt("voice_reverb", 1) != 0;
+    g_enemyOn = g_spatial && OrcsteamIniInt("voice_enemy", 1) != 0;  // "close by" needs the places
+    int enemyFarM = OrcsteamIniInt("voice_enemy_far", 15);
+    g_enemyFar = (float)(enemyFarM < 2 ? 2 : enemyFarM > 100 ? 100 : enemyFarM);
     OverrideLog("voice: %s, %s%s, volume %d%%", g_enabled ? "on" : "off (voice=0)", g_key ? "push-to-talk key " : "open mic",
                 g_key ? key : "", (int)(g_volume * 100 + 0.5f));
     if (g_spatial)
         OverrideLog("voice: spatial, full volume up to %.0f m, %s from %.0f m, reverb %s", g_near,
                     g_radio ? "radio" : "fading out", g_far, g_reverbOn ? "on" : "off");
     else
-        OverrideLog("voice: spatial off (voice_spatial=0), every voice flat");
+        OverrideLog("voice: spatial off (%s), every voice flat", g_enabled ? "voice_spatial=0" : "voice=0");
+    if (g_enemyOn) OverrideLog("voice: enemies heard close by, up to %.0f m (voice_enemy=0 turns it off)", g_enemyFar);
 }
 
 // ---- talkers (game thread, under g_lock) ----
@@ -171,6 +197,33 @@ static Talker* FindTalker(XUID xuid) {
     for (int i = 0; i < g_talkerCount; i++)
         if (g_talkers[i].xuid == xuid) return &g_talkers[i];
     return nullptr;
+}
+
+static void NoteHeardThroughGame(DWORD account) {  // caller holds g_lock
+    GameHeard* slot = nullptr;
+    for (GameHeard& h : g_gameHeard)
+        if (h.account == account) {
+            slot = &h;
+            break;
+        }
+    if (!slot) {  // a free entry, else the oldest
+        slot = &g_gameHeard[0];
+        for (GameHeard& h : g_gameHeard) {
+            if (!h.account) {
+                slot = &h;
+                break;
+            }
+            if ((LONG)(h.tick - slot->tick) < 0) slot = &h;
+        }
+    }
+    slot->account = account;
+    slot->tick = GetTickCount() | 1;
+}
+
+static DWORD HeardThroughGame(DWORD account) {  // caller holds g_lock; 0 = never
+    for (const GameHeard& h : g_gameHeard)
+        if (h.account == account) return h.tick;
+    return 0;
 }
 
 static void QueueIncoming(XUID from, const BYTE* data, DWORD len) {  // caller holds g_lock
@@ -231,6 +284,7 @@ struct Speaker {
     SpatialPoint place;
     DWORD placeTick;
     bool radio, filterSet;
+    bool enemy;  // heard only on our own channel: close by only
     DWORD lastLog;
     float gain;  // levelling, see Level()
     // a big Steam chunk arriving in pieces
@@ -397,7 +451,9 @@ static Speaker* SpeakerFor(XUID xuid, bool create) {
     free->lastLog = 0;
     free->gain = 2.0f;  // a sensible start until the first phrase is measured
     free->fragCount = 0;
-    OverrideLog("voice: playing account %lu", (DWORD)xuid);
+    free->enemy = (xuid & 0xFF00000000000000ull) == kEnemyXuid;
+    free->voice->SetVolume(free->enemy ? 0.0f : 1.0f);  // an enemy stays silent until placed close by
+    OverrideLog("voice: playing %saccount %lu", free->enemy ? "enemy " : "", (DWORD)xuid);
     return free;
 }
 
@@ -577,8 +633,51 @@ static void SetWet(Speaker& s, float wet) {
     s.voice->SetOutputMatrix(g_reverb, 1, 2, matrix);
 }
 
+// An enemy: by distance only, no radio; silent without a place (dead, a menu) and past voice_enemy_far.
+static void PlaceEnemy(Speaker& s, const SpatialFrame* listener, DWORD now) {
+    float d = -1.0f, volume = 0.0f, left = 1.0f, right = 1.0f, wet = 0.0f;
+    if (listener && s.hasPlace && now - s.placeTick <= kSpatialStaleMs) {
+        float dir[3] = {s.place.pos[0] - listener->pos[0], s.place.pos[1] - listener->pos[1], s.place.pos[2] - listener->pos[2]};
+        d = sqrtf(Dot(dir, dir));
+        volume = d <= g_near ? 1.0f : g_near / d;
+        float fadeFrom = g_enemyFar * 0.75f;
+        if (d > fadeFrom) {
+            float fade = 1.0f - (d - fadeFrom) / (g_enemyFar - fadeFrom);
+            volume *= fade > 0 ? fade : 0;
+        }
+        if (d > 0.01f) {
+            const float* t = listener->top;
+            const float* f = listener->front;
+            float rightDir[3] = {t[1] * f[2] - t[2] * f[1], t[2] * f[0] - t[0] * f[2], t[0] * f[1] - t[1] * f[0]};
+            float pan = Dot(dir, rightDir) / d;
+            pan = pan > 1 ? 1 : pan < -1 ? -1 : pan;
+            if (d < 1.5f) pan *= d / 1.5f;
+            float angle = (pan + 1.0f) * 0.785398f;
+            left = 1.41421f * cosf(angle), right = 1.41421f * sinf(angle);
+            left = left > 1 ? 1 : left < kPanFloor ? kPanFloor : left;
+            right = right > 1 ? 1 : right < kPanFloor ? kPanFloor : right;
+        }
+        float env = 0.0f;
+        for (int i = 0; i < s.place.envCount; i++)
+            if (s.place.envValue[i] > env) env = s.place.envValue[i];
+        wet = env * kWetMax * g_reverbWet * 0.5f;
+    }
+    SetFilter(s, false);
+    SetPan(s, left, right);
+    SetWet(s, volume > 0 ? wet : 0.0f);
+    s.voice->SetVolume(volume);
+    if (OrcsteamDiag() && now - s.lastLog >= 2000 && now - s.lastPlayed < 1000) {
+        s.lastLog = now;
+        OverrideLog("voice: enemy account %lu at %.1f m, volume %.2f", (DWORD)s.xuid, d, volume);
+    }
+}
+
 static void PlaceSpeaker(Speaker& s, const SpatialFrame* listener) {
     DWORD now = GetTickCount();
+    if (s.enemy) {
+        PlaceEnemy(s, listener, now);
+        return;
+    }
     if (!g_spatial || !listener || !s.hasPlace || now - s.placeTick > kSpatialStaleMs) {
         // As in 1.3: the talker (1.3, dead, in a menu) or we have no place.
         SetFilter(s, false);
@@ -654,14 +753,160 @@ static void LogStats() {
                 "in: %ld queue full, %ld bad, %ld decode errors",
                 g_sentBlobs, g_sentBytes, g_chatCalls, g_fragmented, g_recvBlobs, g_spatialIn, g_joined, g_fragLost,
                 g_oversize, g_maxChunk, g_overflow, g_droppedIn, g_badBlobs, g_decodeErrors);
+    if (g_directSent || g_directIn)
+        OverrideLog("voice: own channel: sent %ld copies, received %ld, %ld played as enemies", g_directSent, g_directIn,
+                    g_enemyIn);
+}
+
+// ---- who is talking (for overlay.cpp) ----
+
+// The name the game shows: every player's own gamertag is its Steam name made ASCII the same way
+// (overrides.cpp; the game's font has no Cyrillic), 15 characters at most.
+static void NameFromSteam(const char* utf8, wchar_t* out) {
+    char tag[16];
+    out[0] = 0;
+    if (!utf8 || !utf8[0] || !strcmp(utf8, "[unknown]")) return;  // Steam does not know yet: ask again later
+    SteamNameToGamertag(utf8, tag, sizeof(tag));
+    MultiByteToWideChar(CP_ACP, 0, tag, -1, out, kVoiceNameMax);
+}
+
+// Voice thread: names for talkers that have none yet (Steam is only used on this thread).
+static void RefreshNames(const SteamApi& steam) {
+    if (!g_selfName[0] && LocalGamertag()[0]) MultiByteToWideChar(CP_ACP, 0, LocalGamertag(), -1, g_selfName, kVoiceNameMax);
+    XUID missing[kMaxTalkers];
+    int n = 0;
+    Lock();
+    for (int i = 0; i < g_talkerCount; i++)
+        if (!g_talkers[i].name[0]) missing[n++] = g_talkers[i].xuid;
+    Unlock();
+    for (int i = 0; i < n; i++) {
+        wchar_t name[kVoiceNameMax];
+        NameFromSteam(steam.friends->GetFriendPersonaName(CSteamID::Individual((DWORD)missing[i])), name);
+        if (!name[0]) continue;
+        Lock();
+        if (Talker* t = FindTalker(missing[i])) memcpy(t->name, name, sizeof(name));
+        Unlock();
+    }
+}
+
+int VoiceTalkingNow(VoiceTalking* out, int max) {
+    if (!g_enabled || max <= 0) return 0;
+    DWORD now = GetTickCount();
+    int n = 0;
+    Lock();
+    if (g_localActive && g_lastLocalTalk && now - (DWORD)g_lastLocalTalk < kShowTalkingMs) {
+        out[n].account = LocalAccountId();
+        memcpy(out[n].name, g_selfName, sizeof(g_selfName));
+        n++;
+    }
+    for (int i = 0; i < g_talkerCount && n < max; i++) {
+        const Talker& t = g_talkers[i];
+        if (t.muted || !t.lastHeard || now - t.lastHeard >= kShowTalkingMs) continue;
+        out[n].account = (DWORD)t.xuid;
+        memcpy(out[n].name, t.name, sizeof(t.name));
+        n++;
+    }
+    Unlock();
+    return n;
+}
+
+// ---- enemies nearby: our own channel (voice thread) ----
+
+// One piece of our voice, with our place, to everyone else in the match lobby.
+static void SendDirect(const SteamApi& steam, const BYTE* piece, DWORD len, bool hasPlace, const SpatialPoint& place) {
+    unsigned long peers[kMaxPeers];
+    int n = SessionVoiceCopyPeers(peers, kMaxPeers);  // not to 1.5: nothing there reads channel 1
+    if (!n) return;
+    BYTE packet[4 + 2 + 2 + kSpatialChunkMax + 2 + kChunkMax];
+    DWORD at = 0;
+    memcpy(packet, kDirectTag, 4);
+    at = 4;
+    packet[at++] = kBlobMagic;
+    packet[at++] = kBlobVersion;
+    if (hasPlace) {
+        DWORD placeLen = WriteSpatialChunk(packet + at + 2, place);
+        packet[at++] = (BYTE)placeLen;
+        packet[at++] = (BYTE)(placeLen >> 8);
+        at += placeLen;
+    }
+    packet[at++] = (BYTE)len;
+    packet[at++] = (BYTE)(len >> 8);
+    memcpy(packet + at, piece, len);
+    at += len;
+    for (int i = 0; i < n; i++)
+        if (steam.net->SendP2PPacket(CSteamID::Individual(peers[i]), packet, at, kP2PUnreliable, kDirectChannel))
+            InterlockedIncrement(&g_directSent);
+}
+
+static DirectPeer& DirectPeerFor(DWORD account) {
+    DirectPeer* slot = &g_directPeers[0];
+    for (DirectPeer& p : g_directPeers) {
+        if (p.account == account) return p;
+        if (!p.account) {
+            slot = &p;
+            break;
+        }
+        if ((LONG)(p.lastDirect - slot->lastDirect) < 0) slot = &p;
+    }
+    *slot = {account, 0, 0, false};
+    return *slot;
+}
+
+// Copies of other players' voice: dropped for teammates (they come through the game), played for enemies.
+static void ReceiveDirect(const SteamApi& steam, DWORD now) {
+    static InBlob blob;
+    BYTE packet[4 + kInBlobMax];
+    DWORD size = 0;
+    unsigned long peers[kMaxPeers];
+    int peerCount = -1;
+    while (steam.net->IsP2PPacketAvailable(&size, kDirectChannel)) {
+        CSteamID from;
+        if (!steam.net->ReadP2PPacket(packet, sizeof(packet), &size, &from, kDirectChannel)) break;
+        if (size < 4 + 4 || size > sizeof(packet) || memcmp(packet, kDirectTag, 4) || packet[4] != kBlobMagic ||
+            packet[5] != kBlobVersion)
+            continue;
+        InterlockedIncrement(&g_directIn);
+        if (!g_enemyOn) continue;
+        DWORD account = from.AccountId();
+        if (peerCount < 0) peerCount = SessionPeers(peers, kMaxPeers);
+        bool member = false;
+        for (int i = 0; i < peerCount && !member; i++) member = peers[i] == account;
+        if (!member) continue;  // only players of our match
+        Lock();
+        DWORD heard = HeardThroughGame(account);
+        Unlock();
+        DirectPeer& p = DirectPeerFor(account);
+        if (heard && now - heard < kTeamMemoryMs) {  // a teammate
+            if (p.enemy) OverrideLog("voice: account %lu is heard through the game again: a teammate", account);
+            p.enemy = false;
+            p.firstDirect = 0;
+            continue;
+        }
+        if (!p.enemy) {
+            if (!p.firstDirect || now - p.lastDirect > kPhraseGapMs) p.firstDirect = now;
+            p.lastDirect = now;
+            if (now - p.firstDirect < kDecideMs) continue;  // the game's copy may still come
+            p.enemy = true;
+            OverrideLog("voice: account %lu is heard only on our channel: an enemy, close by only", account);
+        }
+        p.lastDirect = now;
+        blob.from = kEnemyXuid | account;
+        blob.len = (WORD)(size - 4);
+        memcpy(blob.data, packet + 4, blob.len);
+        InterlockedIncrement(&g_enemyIn);
+        HandleIncoming(steam, blob);
+    }
 }
 
 static DWORD WINAPI VoiceThread(LPVOID) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool recording = false, rateKnown = false, audioReady = false;
     LONG recordingLogs = 0;
-    DWORD lastStats = GetTickCount(), lastLocal = 0, lastPlace = 0;
+    DWORD lastStats = GetTickCount(), lastLocal = 0, lastPlace = 0, lastNames = 0;
     bool localLogged = false;
+    DWORD recordStart = 0, recordBytes = 0;  // this recording: since when, how much Steam gave
+    bool recordChecked = false;
+    static LONG silentLogs;
     static BYTE chunk[8192];
     static InBlob work[kInBlobs];
     while (!g_stop) {
@@ -678,6 +923,10 @@ static DWORD WINAPI VoiceThread(LPVOID) {
             audioReady = true;
         }
         DWORD now = GetTickCount();
+        if (now - lastNames >= kNamesEveryMs) {
+            lastNames = now;
+            RefreshNames(*steam);
+        }
 
         // Where we are, for our outgoing blobs.
         if (g_spatial && now - lastLocal >= kLocalSpatialEveryMs) {
@@ -694,6 +943,8 @@ static DWORD WINAPI VoiceThread(LPVOID) {
             }
         }
 
+        if (g_master && InterlockedExchange(&g_volumeChanged, 0)) g_master->SetVolume(g_volume);
+
         // Capture: only while the game has a local talker in a session (and, with push-to-talk, the key is down).
         bool want = g_localActive && (!g_key || ((GetAsyncKeyState(g_key) & 0x8000) && OurWindowFocused()));
         if (want != recording) {
@@ -702,11 +953,26 @@ static DWORD WINAPI VoiceThread(LPVOID) {
             recording = want;
             if (InterlockedIncrement(&recordingLogs) <= (OrcsteamDiag() ? 1000 : 4))
                 OverrideLog("voice: recording %s", want ? "started" : "stopped");
+            if (want) {
+                recordStart = now;
+                recordBytes = 0;
+                recordChecked = false;
+            }
         }
         DWORD compressed = 0, raw = 0, written = 0;
-        if (steam->user->GetAvailableVoice(&compressed, &raw, 0) == kVoiceOK && compressed &&
+        int available = steam->user->GetAvailableVoice(&compressed, &raw, 0);
+        // Recording for a while and Steam gives nothing: the microphone (Steam's voice settings), not the key.
+        if (recording && !recordChecked && now - recordStart >= kSilentRecordingMs) {
+            recordChecked = true;
+            if (!recordBytes && InterlockedIncrement(&silentLogs) <= 20)
+                OverrideLog("!! voice: recording for %lu ms, Steam gave no voice (last answer %d): microphone muted, "
+                            "another device in Steam's voice settings, or too quiet for Steam's voice detection",
+                            now - recordStart, available);
+        }
+        if (available == kVoiceOK && compressed &&
             steam->user->GetVoice(true, chunk, sizeof(chunk), &written, false, nullptr, 0, nullptr, 0) == kVoiceOK &&
             written) {
+            recordBytes += written;
             if ((LONG)written > g_maxChunk) InterlockedExchange(&g_maxChunk, (LONG)written);
             static BYTE fragId;
             DWORD single = kChunkMax - (2 + kSpatialChunkMax);  // what fits next to our place in one blob
@@ -714,6 +980,9 @@ static DWORD WINAPI VoiceThread(LPVOID) {
             if (pieces > kMaxFrags) {
                 InterlockedIncrement(&g_oversize);  // over 2.4 KB at once: Steam stalled, drop it
             } else {
+                static OutChunk copies[kMaxFrags];
+                bool hasPlace = false;
+                SpatialPoint place;
                 Lock();
                 fragId++;
                 for (DWORD i = 0; i < pieces; i++) {
@@ -735,8 +1004,13 @@ static DWORD WINAPI VoiceThread(LPVOID) {
                         memcpy(c.data + kFragHeader, chunk + at, part);
                         c.len = (WORD)(kFragHeader + part);
                     }
+                    copies[i] = c;
                 }
+                hasPlace = g_localValid;
+                place = g_local;
                 Unlock();
+                if (g_enemyOn)  // the same pieces to the players the game does not send to (enemies)
+                    for (DWORD i = 0; i < pieces; i++) SendDirect(*steam, copies[i].data, copies[i].len, hasPlace, place);
                 if (pieces > 1) InterlockedIncrement(&g_fragmented);
                 InterlockedExchange(&g_lastLocalTalk, (LONG)GetTickCount());
             }
@@ -750,6 +1024,7 @@ static DWORD WINAPI VoiceThread(LPVOID) {
         g_inCount = 0;
         Unlock();
         for (int i = 0; i < n; i++) HandleIncoming(*steam, work[i]);
+        ReceiveDirect(*steam, now);
 
         // Placement of every voice, and the reverb for where we are.
         if (now - lastPlace >= kSpatialApplyMs) {
@@ -773,7 +1048,8 @@ static DWORD WINAPI VoiceThread(LPVOID) {
         }
 
         for (Speaker& s : g_speakers)
-            if (s.xuid && now - s.lastPlayed > kSpeakerIdleMs) DestroySpeaker(s);
+            if (s.xuid && (LONG)(now - s.lastPlayed) > (LONG)kSpeakerIdleMs) DestroySpeaker(s);  // signed: a speaker
+                                                                                             // made this tick is newer than now
         if (now - lastStats >= kStatsEveryMs) {
             LogStats();
             lastStats = now;
@@ -799,6 +1075,8 @@ static void StartThread() {
     InterlockedExchange(&g_stop, 0);
     g_thread = CreateThread(nullptr, 0, VoiceThread, nullptr, 0, nullptr);
 }
+
+bool VoiceReadsDirect() { return g_thread != nullptr; }
 
 void VoiceShutdown() {
     if (!g_thread) return;
@@ -853,7 +1131,7 @@ public:
     }
     virtual HRESULT_T __stdcall RegisterRemoteTalker(XUID xuid, void* a, void* b, void* c) {
         ::Lock();
-        if (!FindTalker(xuid) && g_talkerCount < kMaxTalkers) g_talkers[g_talkerCount++] = {xuid, false, 0};
+        if (!FindTalker(xuid) && g_talkerCount < kMaxTalkers) g_talkers[g_talkerCount++] = {xuid, false, 0, {}};
         ::Unlock();
         return 0;
     }
@@ -940,6 +1218,7 @@ public:
             return 0;
         }
         ::Lock();
+        NoteHeardThroughGame((DWORD)xuid);  // a teammate: its copies on our own channel are not needed
         Talker* t = FindTalker(xuid);  // not registered (yet): still played, only a mute applies to a known talker
         if (!t || !t->muted) {
             if (t) t->lastHeard = GetTickCount();

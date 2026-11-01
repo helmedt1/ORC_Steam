@@ -253,6 +253,8 @@ static float Dist(const AkVector& a, const AkVector& b) {
     return sqrtf(dx * dx + dy * dy + dz * dz);
 }
 
+bool SpatialActive() { return g_installed == 1; }
+
 bool SpatialListener(SpatialFrame* out) {
     if (!g_installed || !g_getListener) return false;
     AkListenerPosition lp = {};
